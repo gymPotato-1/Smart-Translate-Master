@@ -74,17 +74,6 @@ These settings are temporary and must be entered again when opening a new termin
 
 **Security:** Never commit API keys to GitHub or include them in screenshots.
 
-### 5. Verify environment variables
-
-In CMD:
-
-```cmd
-if defined SPEECH_KEY (echo Speech key is set) else (echo Speech key is missing)
-if defined TRANSLATOR_KEY (echo Translator key is set) else (echo Translator key is missing)
-```
-
-Both keys should be set before running the program.
-
 ## Run the Prototype
 
 Connect headphones and select the correct microphone and audio output in Windows.
@@ -92,7 +81,7 @@ Connect headphones and select the correct microphone and audio output in Windows
 With the virtual environment active and Azure credentials configured, run:
 
 ```cmd
-python Modules/translator.py
+python main_app.py
 ```
 
 1. Select target language by entering a number.
