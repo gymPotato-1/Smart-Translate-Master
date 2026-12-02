@@ -9,6 +9,7 @@ FILLERS = {
     "es": ["eh", "em", "mmm"],
     "fr": ["euh", "heu"],
     "ja": ["えーと", "えっと", "あのー"],
+    "de": ["äh", "also"]
 }
 
 # Characters that indicate a likely sentence ending

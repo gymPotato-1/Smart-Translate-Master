@@ -4,10 +4,12 @@ from dataclasses import replace
 import os
 import queue
 import threading
+import sounddevice as sd
 
 from Modules.utterance_filter import remove_fillers
 from .languages import LANGUAGES
 from .models import TranscriptEntry, TranslationEvent, timestamp
+from Modules.voice_classifier import classify_voice
 
 
 class AzureService:
@@ -28,6 +30,11 @@ class AzureService:
         self.translation_queue = queue.Queue()
         self.audio_queue = queue.Queue()
         self.thread = None
+        self.sample_rate = 16000
+        self.audio_buffer = bytearray()
+        self.audio_lock = threading.Lock()
+        self.audio_start_sample = 0
+        self.push_stream = None
 
     def emit(self, kind, message="", entry=None):
         self.events.put(TranslationEvent(
@@ -53,6 +60,7 @@ class AzureService:
 
     def _run(self):
         recognizer = None
+        microphone = None
         workers = []
         try:
             names = ("SPEECH_KEY", "SPEECH_REGION", "TRANSLATOR_KEY", "TRANSLATOR_REGION")
@@ -82,11 +90,33 @@ class AzureService:
                         languages=[lang.speech for lang in LANGUAGES.values()]
                     )
                 )
+            
+            audio_format = sdk.audio.AudioStreamFormat(
+                samples_per_second=self.sample_rate,
+                bits_per_sample=16,
+                channels=1,
+            )
+
+            self.push_stream = sdk.audio.PushAudioInputStream(
+                stream_format=audio_format
+            )
+
             recognizer = sdk.SpeechRecognizer(
                 speech_config=config,
-                audio_config=sdk.audio.AudioConfig(use_default_microphone=True),
+                audio_config=sdk.audio.AudioConfig(
+                    stream=self.push_stream
+                ),
                 **recognition_options,
             )
+
+            microphone = sd.RawInputStream(
+                samplerate=self.sample_rate,
+                channels=1,
+                dtype="int16",
+                blocksize=1600,
+                callback=self._microphone_callback,
+            )
+
             recognizer.recognizing.connect(self._on_partial)
             recognizer.recognized.connect(self._on_final)
             recognizer.canceled.connect(self._on_canceled)
@@ -99,6 +129,7 @@ class AzureService:
                 self.accepting = not self.stop_requested.is_set()
             if not self.stop_requested.is_set():
                 recognizer.start_continuous_recognition_async().get()
+                microphone.start()
                 self.emit("meeting_started")
                 with self.lock:
                     if not self.stop_requested.is_set():
@@ -109,6 +140,12 @@ class AzureService:
         finally:
             self.stop()
             self.emit("status", "Stopping")
+            if microphone is not None:
+                microphone.stop()
+                microphone.close()
+
+            if self.push_stream is not None:
+                self.push_stream.close()
             if recognizer is not None:
                 try:
                     recognizer.stop_continuous_recognition_async().get()
@@ -143,16 +180,28 @@ class AzureService:
                 return
             source = (self.source_language.speech if self.source_language is not None
                       else self.sdk.AutoDetectSourceLanguageResult(event.result).language or "")
+            voice_type = self._get_voice_type(event.result)
             with self.lock:
                 if not self.accepting:
                     return
                 target = self.target  # Snapshot at final recognition, not translation time.
                 self.sequence += 1
+                
                 entry = TranscriptEntry(
-                    self.session_id, self.sequence, timestamp(), original,
-                    remove_fillers(original, source), source, target.translate,
-                    target.name, target.voice,
+                    self.session_id,
+                    self.sequence,
+                    timestamp(),
+                    original,
+                    remove_fillers(original, source),
+                    source,
+                    target.translate,
+                    target.name,
+                    target.get_voice(voice_type),
                 )
+
+                print(f"Detected voice type: {voice_type}")
+                print(f"Selected output voice: {entry.voice}")
+
                 self.emit("recognized", entry=entry)
                 self.pending += 1
                 self.emit("status", "Translating")
@@ -217,3 +266,49 @@ class AzureService:
                 self.emit("audio_completed", entry=entry)
             except Exception as error:
                 self._error("Audio playback failed", error)
+
+    def _microphone_callback(self, indata, frames, time, status):
+        audio_bytes = bytes(indata)
+
+        with self.audio_lock:
+            self.audio_buffer.extend(audio_bytes)
+
+            # Keep the most recent 120 seconds of audio.
+            max_bytes = self.sample_rate * 2 * 120
+
+            if len(self.audio_buffer) > max_bytes:
+                excess = len(self.audio_buffer) - max_bytes
+
+                del self.audio_buffer[:excess]
+
+                self.audio_start_sample += excess // 2
+
+        if self.push_stream is not None:
+            self.push_stream.write(audio_bytes)
+
+
+    def _get_voice_type(self, result):
+        # Azure timestamps use 100-nanosecond ticks.
+        start_sample = int(
+            result.offset * self.sample_rate / 10_000_000
+        )
+
+        end_sample = start_sample + int(
+            result.duration * self.sample_rate / 10_000_000
+        )
+
+        with self.audio_lock:
+            start = start_sample - self.audio_start_sample
+            end = end_sample - self.audio_start_sample
+
+            if start < 0 or end <= start:
+                return "unknown"
+
+            if end * 2 > len(self.audio_buffer):
+                return "unknown"
+
+            audio = bytes(
+                self.audio_buffer[start * 2:end * 2]
+            )
+
+        return classify_voice(audio)
